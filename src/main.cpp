@@ -413,12 +413,16 @@ static void startFileDrag(const std::string& pathUtf8) {
     std::wstring wp = toWide(pathUtf8);
     PIDLIST_ABSOLUTE pidl = nullptr;
     if (FAILED(SHParseDisplayName(wp.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl) return;
-    ComPtr<IDataObject> dataObj;
-    if (SUCCEEDED(SHCreateDataObject(nullptr, 1, reinterpret_cast<PCUITEMID_CHILD_ARRAY>(&pidl), nullptr, IID_PPV_ARGS(&dataObj)))) {
-        auto* src = new SimpleDropSource();
-        DWORD effect = 0;
-        DoDragDrop(dataObj.Get(), src, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
-        src->Release();
+    ComPtr<IShellFolder> folder;
+    PCUITEMID_CHILD child = nullptr;
+    if (SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&folder), &child)) && folder && child) {
+        ComPtr<IDataObject> dataObj;
+        if (SUCCEEDED(folder->GetUIObjectOf(g_app.hwnd, 1, &child, IID_IDataObject, nullptr, reinterpret_cast<void**>(dataObj.GetAddressOf()))) && dataObj) {
+            auto* src = new SimpleDropSource();
+            DWORD effect = 0;
+            DoDragDrop(dataObj.Get(), src, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
+            src->Release();
+        }
     }
     CoTaskMemFree(pidl);
 }
