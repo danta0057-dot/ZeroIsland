@@ -68,10 +68,21 @@ jobs:
           name: ZeroIsland-Windows-x64
           path: ZeroIsland-Windows-x64.zip
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (version tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: ZeroIsland ${{ github.ref_name }}
           files: ZeroIsland-Windows-x64.zip
           generate_release_notes: true
+
+      - name: Publish GitHub Release (latest on main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          target_commitish: ${{ github.sha }}
+          name: ZeroIsland (Latest)
+          body: Auto-built from commit ${{ github.sha }}.
+          files: ZeroIsland-Windows-x64.zip
+          make_latest: "true"
