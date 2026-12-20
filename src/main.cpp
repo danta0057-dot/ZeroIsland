@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <shlobj.h>
+#include <ole2.h>
 #include <wrl.h>
 #include <WebView2.h>
 #include <filesystem>
@@ -47,6 +49,10 @@ struct AppState {
     bool visible = true;
 
     std::string lang = "ru";
+    bool bindsPaused = false;
+    bool quickOpen = false;
+    bool focusOn = false;
+    bool blurActive = false;
     std::vector<std::string> clipHistory;
     std::mutex clipMu;
 
@@ -182,7 +188,239 @@ static std::string readFileAsDataUrl(const std::string& pathUtf8) {
     if (ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
     else if (ext == ".webp") mime = "image/webp";
     else if (ext == ".gif") mime = "image/gif";
+    else if (ext == ".wav") mime = "audio/wav";
+    else if (ext == ".mp3") mime = "audio/mpeg";
+    else if (ext == ".ogg") mime = "audio/ogg";
     return "data:" + mime + ";base64," + base64Encode(buf.data(), buf.size());
+}
+
+static std::string todayKey() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    return buf;
+}
+
+static void recordStat(const std::string& name) {
+    if (name.empty()) return;
+    Json all = loadJsonFile("stats.json", Json::makeObj());
+    if (!all.isObj()) all = Json::makeObj();
+    std::string day = todayKey();
+    Json d = all.has(day) && all.get(day).isObj() ? all.get(day) : Json::makeObj();
+    int cur = d.has(name) ? d.get(name).asInt(0) : 0;
+    d.set(name, Json::makeNum(cur + 1));
+    all.set(day, d);
+    saveJsonFile("stats.json", all);
+}
+
+static std::string extractAppIconDataUrl(const std::string& pathUtf8) {
+    if (pathUtf8.empty()) return "";
+    SHFILEINFOW sfi{};
+    if (!SHGetFileInfoW(toWide(pathUtf8).c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) || !sfi.hIcon)
+        return "";
+
+    constexpr int SZ = 32;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = SZ;
+    bi.bmiHeader.biHeight = SZ; // bottom-up BMP
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP hbm = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    std::string out;
+    if (hbm && bits) {
+        HDC mem = CreateCompatibleDC(hdc);
+        HGDIOBJ old = SelectObject(mem, hbm);
+        memset(bits, 0, SZ * SZ * 4);
+        DrawIconEx(mem, 0, 0, sfi.hIcon, SZ, SZ, 0, nullptr, DI_NORMAL);
+        SelectObject(mem, old);
+        DeleteDC(mem);
+
+        const size_t pixelBytes = SZ * SZ * 4;
+        std::vector<unsigned char> bmp(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + pixelBytes);
+        BITMAPFILEHEADER bfh{};
+        bfh.bfType = 0x4D42;
+        bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        bfh.bfSize = static_cast<DWORD>(bmp.size());
+        memcpy(bmp.data(), &bfh, sizeof(bfh));
+        memcpy(bmp.data() + sizeof(bfh), &bi.bmiHeader, sizeof(bi.bmiHeader));
+        memcpy(bmp.data() + bfh.bfOffBits, bits, pixelBytes);
+        out = "data:image/bmp;base64," + base64Encode(bmp.data(), bmp.size());
+    }
+    if (hbm) DeleteObject(hbm);
+    if (hdc) ReleaseDC(nullptr, hdc);
+    DestroyIcon(sfi.hIcon);
+    return out;
+}
+
+static bool focusWindowMatching(const std::string& appHint, const std::string& titleHint) {
+    auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+        return s;
+    };
+    struct SearchCtx {
+        std::string app;
+        std::string title;
+        HWND found = nullptr;
+    } ctx{ lower(appHint), lower(titleHint), nullptr };
+
+    if (ctx.app.empty() && ctx.title.empty()) return false;
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<SearchCtx*>(lp);
+        if (!IsWindowVisible(hwnd) || hwnd == g_app.hwnd) return TRUE;
+        wchar_t wt[256] = {};
+        GetWindowTextW(hwnd, wt, 256);
+        std::string title = toUtf8(wt);
+        std::transform(title.begin(), title.end(), title.begin(), ::tolower);
+        if (title.empty()) return TRUE;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        std::string exe;
+        if (pid) {
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hp) {
+                wchar_t ep[MAX_PATH] = {};
+                DWORD sz = MAX_PATH;
+                if (QueryFullProcessImageNameW(hp, 0, ep, &sz)) {
+                    exe = toUtf8(std::filesystem::path(ep).stem().wstring());
+                    std::transform(exe.begin(), exe.end(), exe.begin(), ::tolower);
+                }
+                CloseHandle(hp);
+            }
+        }
+        bool matchApp = !c->app.empty() && ((!exe.empty() && (c->app.find(exe) != std::string::npos || exe.find(c->app) != std::string::npos)));
+        bool matchTitle = !c->title.empty() && title.find(c->title) != std::string::npos;
+        if (matchApp || matchTitle) {
+            c->found = hwnd;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.found) {
+        if (IsIconic(ctx.found)) ShowWindow(ctx.found, SW_RESTORE);
+        SetForegroundWindow(ctx.found);
+        return true;
+    }
+    return false;
+}
+
+static bool moveToDisplay(int targetIdx) {
+    struct MonCtx { int idx = 0; int target = 0; bool ok = false; RECT wa{}; } ctx{ 0, targetIdx, false, {} };
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<MonCtx*>(lp);
+        if (c->idx == c->target) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hm, &mi)) {
+                c->wa = mi.rcWork;
+                c->ok = true;
+            }
+            return FALSE;
+        }
+        c->idx++;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.ok) return false;
+    int x = ctx.wa.left + ((ctx.wa.right - ctx.wa.left) - WIN_W) / 2;
+    int y = ctx.wa.top + 6;
+    SetWindowPos(g_app.hwnd, HWND_TOPMOST, x, y, WIN_W, WIN_H, SWP_NOACTIVATE);
+    Json c = loadJsonFile("custom.json", Json::makeObj());
+    if (!c.isObj()) c = Json::makeObj();
+    c.set("x", Json::makeNum(x));
+    c.set("y", Json::makeNum(y));
+    c.set("displayId", Json::makeNum(targetIdx));
+    saveJsonFile("custom.json", c);
+    return true;
+}
+
+static void captureBlurBackground() {
+    RECT wr{};
+    GetWindowRect(g_app.hwnd, &wr);
+    int w = wr.right - wr.left;
+    int h = 140; // compact strip behind the island bar
+    if (w <= 0 || h <= 0) return;
+
+    // Temporarily hide so we capture what's behind the island
+    ShowWindow(g_app.hwnd, SW_HIDE);
+    HDC screenDc = GetDC(nullptr);
+    HDC memDc = CreateCompatibleDC(screenDc);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hbm = CreateDIBSection(screenDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (hbm && bits) {
+        HGDIOBJ old = SelectObject(memDc, hbm);
+        BitBlt(memDc, 0, 0, w, h, screenDc, wr.left, wr.top, SRCCOPY);
+        SelectObject(memDc, old);
+        const size_t pixelBytes = static_cast<size_t>(w) * h * 4;
+        std::vector<unsigned char> bmp(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + pixelBytes);
+        BITMAPFILEHEADER bfh{};
+        bfh.bfType = 0x4D42;
+        bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        bfh.bfSize = static_cast<DWORD>(bmp.size());
+        memcpy(bmp.data(), &bfh, sizeof(bfh));
+        memcpy(bmp.data() + sizeof(bfh), &bi.bmiHeader, sizeof(bi.bmiHeader));
+        memcpy(bmp.data() + bfh.bfOffBits, bits, pixelBytes);
+        std::string url = "data:image/bmp;base64," + base64Encode(bmp.data(), bmp.size());
+        Json d = Json::makeObj();
+        d.set("img", Json::makeStr(url));
+        d.set("w", Json::makeNum(w));
+        d.set("h", Json::makeNum(h));
+        pushEvent("blur-bg", d);
+    }
+    if (hbm) DeleteObject(hbm);
+    if (memDc) DeleteDC(memDc);
+    if (screenDc) ReleaseDC(nullptr, screenDc);
+    if (g_app.visible) ShowWindow(g_app.hwnd, SW_SHOWNOACTIVATE);
+}
+
+class SimpleDropSource : public IDropSource {
+    LONG refs_ = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IDropSource) { *ppv = this; AddRef(); return S_OK; }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG r = InterlockedDecrement(&refs_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL esc, DWORD keyState) override {
+        if (esc) return DRAGDROP_S_CANCEL;
+        if (!(keyState & MK_LBUTTON)) return DRAGDROP_S_DROP;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+};
+
+static void startFileDrag(const std::string& pathUtf8) {
+    if (pathUtf8.empty()) return;
+    std::wstring wp = toWide(pathUtf8);
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (FAILED(SHParseDisplayName(wp.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl) return;
+    ComPtr<IDataObject> dataObj;
+    if (SUCCEEDED(SHCreateDataObject(nullptr, 1, reinterpret_cast<PCUITEMID_CHILD_ARRAY>(&pidl), nullptr, IID_PPV_ARGS(&dataObj)))) {
+        auto* src = new SimpleDropSource();
+        DWORD effect = 0;
+        DoDragDrop(dataObj.Get(), src, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
+        src->Release();
+    }
+    CoTaskMemFree(pidl);
 }
 
 static void handleSend(const std::string& cmd, const Json& args) {
@@ -234,6 +472,29 @@ static void handleSend(const std::string& cmd, const Json& args) {
     } else if (cmd == "dl-open") {
         std::string p = args.at(0).asStr();
         if (!p.empty()) ShellExecuteW(nullptr, L"open", toWide(p).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (cmd == "screenshot") {
+        ShellExecuteW(nullptr, L"open", L"ms-screenclip:", nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (cmd == "mic-toggle") {
+        int m = AudioEngine::toggleMicMute();
+        Json ev = Json::makeObj();
+        ev.set("kind", Json::makeStr("mic"));
+        ev.set("muted", Json::makeBool(m == 1));
+        pushEvent("ev", ev);
+    } else if (cmd == "binds-pause") {
+        g_app.bindsPaused = args.at(0).asBool();
+    } else if (cmd == "quick-state") {
+        g_app.quickOpen = args.at(0).asBool();
+        if (g_app.quickOpen) {
+            setClickThrough(false);
+            SetForegroundWindow(g_app.hwnd);
+        }
+    } else if (cmd == "blur-active") {
+        g_app.blurActive = args.at(0).asBool();
+        if (g_app.blurActive) captureBlurBackground();
+    } else if (cmd == "stat-add") {
+        recordStat(args.at(0).asStr());
+    } else if (cmd == "shelf-drag") {
+        startFileDrag(args.at(0).asStr());
     } else if (cmd == "custom-drag-start") {
         POINT pt{};
         GetCursorPos(&pt);
@@ -268,6 +529,13 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
         std::string txt = args.at(0).asStr();
         std::string to = args.at(1).asStr();
         std::thread([id, txt, to] { pushResult(id, SystemMonitor::fetchTranslate(txt, to)); }).detach();
+        return;
+    }
+    if (cmd == "lyrics-get") {
+        const Json& q = args.at(0);
+        std::string artist = q.get("artist").asStr();
+        std::string title = q.get("title").asStr();
+        std::thread([id, artist, title] { pushResult(id, SystemMonitor::fetchLyrics(artist, title)); }).detach();
         return;
     }
 
@@ -451,7 +719,48 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
     } else if (cmd == "eco-get" || cmd == "eco-set" || cmd == "notif-get" || cmd == "notif-set") {
         pushResult(id, Json::makeBool(false));
     } else if (cmd == "day-summary") {
-        pushResult(id, Json::makeObj());
+        Json all = loadJsonFile("stats.json", Json::makeObj());
+        std::string day = todayKey();
+        pushResult(id, all.has(day) ? all.get(day) : Json::makeObj());
+    } else if (cmd == "app-icon") {
+        pushResult(id, Json::makeStr(extractAppIconDataUrl(args.at(0).asStr())));
+    } else if (cmd == "media-focus") {
+        pushResult(id, Json::makeBool(focusWindowMatching(args.at(0).asStr(), args.at(1).asStr())));
+    } else if (cmd == "media-open-track") {
+        const Json& t = args.at(0);
+        std::string appHint = t.isObj() ? t.get("source").asStr() : t.asStr();
+        std::string titleHint = t.isObj() ? t.get("title").asStr() : "";
+        pushResult(id, Json::makeBool(focusWindowMatching(appHint, titleHint)));
+    } else if (cmd == "notif-act") {
+        std::string appHint = args.at(1).asStr();
+        pushResult(id, Json::makeBool(focusWindowMatching(appHint, "")));
+    } else if (cmd == "display-set") {
+        pushResult(id, Json::makeBool(moveToDisplay(args.at(0).asInt(0))));
+    } else if (cmd == "focus") {
+        g_app.focusOn = args.at(0).asBool();
+        Json d = Json::makeObj();
+        d.set("on", Json::makeBool(g_app.focusOn));
+        pushEvent("focus-live", d);
+        pushResult(id, Json::makeBool(g_app.focusOn));
+    } else if (cmd == "sound-load") {
+        Json s = loadJsonFile("state.json", Json::makeObj());
+        std::string p = s.has("notifSound") ? s.get("notifSound").asStr() : "";
+        pushResult(id, p.empty() ? Json::makeNull() : Json::makeStr(readFileAsDataUrl(p)));
+    } else if (cmd == "sound-pick") {
+        std::string p = pickFileDialog(L"Audio\0*.wav;*.mp3;*.ogg\0All Files\0*.*\0", L"Select notification sound");
+        if (!p.empty()) {
+            Json s = loadJsonFile("state.json", Json::makeObj());
+            if (!s.isObj()) s = Json::makeObj();
+            s.set("notifSound", Json::makeStr(p));
+            saveJsonFile("state.json", s);
+            pushResult(id, Json::makeStr(readFileAsDataUrl(p)));
+        } else {
+            pushResult(id, Json::makeNull());
+        }
+    } else if (cmd == "sound-clear") {
+        Json s = loadJsonFile("state.json", Json::makeObj());
+        if (s.isObj()) { s.obj.erase("notifSound"); saveJsonFile("state.json", s); }
+        pushResult(id, Json::makeBool(true));
     } else {
         pushResult(id, Json::makeNull());
     }
@@ -639,7 +948,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    OleInitialize(nullptr);
 
     zi::Json st = zi::loadJsonFile("state.json", zi::Json::makeObj());
     if (st.has("lang") && st.get("lang").isStr()) zi::g_app.lang = st.get("lang").asStr();
@@ -674,7 +983,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         DispatchMessageW(&msg);
     }
 
-    CoUninitialize();
+    OleUninitialize();
     if (mutex) CloseHandle(mutex);
     return 0;
 }

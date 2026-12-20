@@ -68,6 +68,25 @@ public:
         return static_cast<int>(std::lround(lvl * 100.0f));
     }
 
+    // Returns 1 if muted after toggle, 0 if unmuted, -1 on failure.
+    static int toggleMicMute() {
+        ComPtr<IMMDeviceEnumerator> en;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))))
+            return -1;
+        ComPtr<IMMDevice> dev;
+        if (FAILED(en->GetDefaultAudioEndpoint(eCapture, eCommunications, &dev)) &&
+            FAILED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev)))
+            return -1;
+        ComPtr<IAudioEndpointVolume> ep;
+        if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(ep.GetAddressOf()))))
+            return -1;
+        BOOL muted = FALSE;
+        ep->GetMute(&muted);
+        BOOL next = !muted;
+        if (FAILED(ep->SetMute(next, nullptr))) return -1;
+        return next ? 1 : 0;
+    }
+
     static Json getMixerSessions() {
         Json arr = Json::makeArr();
         ComPtr<IMMDeviceEnumerator> en;

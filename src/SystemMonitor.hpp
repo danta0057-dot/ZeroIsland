@@ -193,6 +193,22 @@ public:
         return out;
     }
 
+    static Json fetchLyrics(const std::string& artist, const std::string& title) {
+        Json out = Json::makeObj();
+        if (title.empty()) { out.set("ok", Json::makeBool(false)); return out; }
+        std::string path = "/api/get?track_name=" + urlEncode(title) + "&artist_name=" + urlEncode(artist);
+        std::string raw = httpGet(L"lrclib.net", toWide(path));
+        Json j = Json::parse(raw);
+        if (!j.isObj() || (!j.has("syncedLyrics") && !j.has("plainLyrics"))) {
+            out.set("ok", Json::makeBool(false));
+            return out;
+        }
+        out.set("ok", Json::makeBool(true));
+        out.set("synced", j.get("syncedLyrics"));
+        out.set("plain", j.get("plainLyrics"));
+        return out;
+    }
+
 private:
     bool hasPrev_ = false;
     uint64_t prevIdle_ = 0, prevKern_ = 0, prevUser_ = 0;
