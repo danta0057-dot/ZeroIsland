@@ -52,7 +52,8 @@ struct AppState {
     bool quickOpen = false;
     bool focusOn = false;
     bool blurActive = false;
-    std::vector<std::string> clipHistory;
+    struct ClipItem { std::string text; double at = 0; };
+    std::vector<ClipItem> clipHistory;
     std::mutex clipMu;
 
     std::mutex pushMu;
@@ -128,22 +129,60 @@ static void flushPushQueue() {
     }
 }
 
-static void positionWindowTopCenter() {
-    RECT wa{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+static double nowMs() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return static_cast<double>((t - 116444736000000000ULL) / 10000ULL);
+}
+
+static RECT getWorkAreaForDisplay(int targetIdx) {
+    struct MonCtx { int idx = 0; int target = 0; bool ok = false; RECT wa{}; } ctx{ 0, targetIdx, false, {} };
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<MonCtx*>(lp);
+        if (c->idx == c->target) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hm, &mi)) { c->wa = mi.rcWork; c->ok = true; }
+            return FALSE;
+        }
+        c->idx++;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.ok) SystemParametersInfoW(SPI_GETWORKAREA, 0, &ctx.wa, 0);
+    return ctx.wa;
+}
+
+static void positionWindowForCustom(const Json& c) {
+    int dispId = c.has("displayId") ? c.get("displayId").asInt(0) : 0;
+    RECT wa = getWorkAreaForDisplay(dispId);
     int w = winW(), h = winH();
+    std::string pos = c.has("position") ? c.get("position").asStr() : "center";
     int x = wa.left + ((wa.right - wa.left) - w) / 2;
     int y = wa.top + 4;
+    if (pos == "left") {
+        x = wa.left + 4;
+        y = wa.top + ((wa.bottom - wa.top) - h) / 2;
+    } else if (pos == "right") {
+        x = wa.right - w - 4;
+        y = wa.top + ((wa.bottom - wa.top) - h) / 2;
+    } else if (pos == "bottom") {
+        x = wa.left + ((wa.right - wa.left) - w) / 2;
+        y = wa.bottom - h - 4;
+    } else if (pos == "custom" && c.has("posX") && c.get("posX").isNum() && c.has("posY") && c.get("posY").isNum()) {
+        x = c.get("posX").asInt();
+        y = c.get("posY").asInt();
+    }
     SetWindowPos(g_app.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+
+static void positionWindowTopCenter() {
+    positionWindowForCustom(Json::makeObj());
 }
 
 static void applyWindowPosFromCustom() {
     Json c = loadJsonFile("custom.json", Json::makeObj());
-    if (c.has("posX") && c.get("posX").isNum() && c.has("posY") && c.get("posY").isNum()) {
-        SetWindowPos(g_app.hwnd, HWND_TOPMOST, c.get("posX").asInt(), c.get("posY").asInt(), winW(), winH(), SWP_NOACTIVATE);
-    } else {
-        positionWindowTopCenter();
-    }
+    positionWindowForCustom(c);
 }
 
 static std::string pickFileDialog(const wchar_t* filter, const wchar_t* title) {
@@ -518,16 +557,6 @@ static void handleSend(const std::string& cmd, const Json& args) {
         startFileDrag(args.at(0).asStr());
     } else if (cmd == "custom-drag-start") {
         g_app.dragging = true;
-    } else if (cmd == "custom-drag-end") {
-        g_app.dragging = false;
-        RECT wr{};
-        GetWindowRect(g_app.hwnd, &wr);
-        Json c = loadJsonFile("custom.json", Json::makeObj());
-        if (!c.isObj()) c = Json::makeObj();
-        c.set("position", Json::makeStr("custom"));
-        c.set("posX", Json::makeNum(wr.left));
-        c.set("posY", Json::makeNum(wr.top));
-        saveJsonFile("custom.json", c);
     }
 }
 
@@ -560,7 +589,9 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
     } else if (cmd == "dev-batt") {
         pushResult(id, SystemMonitor::getBattery());
     } else if (cmd == "displays-list") {
-        pushResult(id, SystemMonitor::getDisplays());
+        Json c = loadJsonFile("custom.json", Json::makeObj());
+        int curId = c.has("displayId") ? c.get("displayId").asInt(0) : 0;
+        pushResult(id, SystemMonitor::getDisplays(curId));
     } else if (cmd == "vol") {
         std::string mode = args.at(0).asStr();
         int level = args.at(1).asInt(-1);
@@ -573,8 +604,8 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
         bool muted = false;
         int v = AudioEngine::getMasterVolume(&muted);
         Json o = Json::makeObj();
-        o.set("v", Json::makeNum(v));
-        o.set("m", Json::makeBool(muted));
+        o.set("master", Json::makeNum(v));
+        o.set("mute", Json::makeBool(muted));
         o.set("apps", AudioEngine::getMixerSessions());
         pushResult(id, o);
     } else if (cmd == "cursor-in-win") {
@@ -626,7 +657,14 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
         if (!c.has("size")) c.set("size", Json::makeStr("medium"));
         pushResult(id, c);
     } else if (cmd == "custom-save") {
-        saveJsonFile("custom.json", args.at(0));
+        Json incoming = args.at(0);
+        if (incoming.isObj()) {
+            Json prev = loadJsonFile("custom.json", Json::makeObj());
+            if (!incoming.has("displayId") && prev.has("displayId"))
+                incoming.set("displayId", prev.get("displayId"));
+            saveJsonFile("custom.json", incoming);
+            positionWindowForCustom(incoming);
+        }
         pushResult(id, Json::makeBool(true));
     } else if (cmd == "custom-drag-move") {
         if (!g_app.dragging) { pushResult(id, Json::makeObj()); return; }
@@ -671,7 +709,14 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
         pushResult(id, Json::makeBool(true));
     } else if (cmd == "apps-pick") {
         std::string p = pickFileDialog(L"Programs\0*.exe;*.lnk;*.bat\0All Files\0*.*\0", L"Add app");
-        pushResult(id, p.empty() ? Json::makeNull() : Json::makeStr(p));
+        Json arr = Json::makeArr();
+        if (!p.empty()) {
+            Json item = Json::makeObj();
+            item.set("name", Json::makeStr(toUtf8(std::filesystem::path(toWide(p)).stem().wstring())));
+            item.set("path", Json::makeStr(p));
+            arr.push(std::move(item));
+        }
+        pushResult(id, arr);
     } else if (cmd == "app-launch") {
         std::string p = args.at(0).asStr();
         if (!p.empty()) ShellExecuteW(nullptr, L"open", toWide(p).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -730,13 +775,19 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
     } else if (cmd == "clip-list") {
         Json arr = Json::makeArr();
         std::lock_guard<std::mutex> lk(g_app.clipMu);
-        for (const auto& s : g_app.clipHistory) arr.push(Json::makeStr(s));
+        for (const auto& it : g_app.clipHistory) {
+            Json o = Json::makeObj();
+            o.set("kind", Json::makeStr("text"));
+            o.set("text", Json::makeStr(it.text));
+            o.set("at", Json::makeNum(it.at));
+            arr.push(std::move(o));
+        }
         pushResult(id, arr);
     } else if (cmd == "clip-use") {
         int idx = args.at(0).asInt(-1);
         std::lock_guard<std::mutex> lk(g_app.clipMu);
         if (idx >= 0 && static_cast<size_t>(idx) < g_app.clipHistory.size()) {
-            setClipboardText(g_app.clipHistory[idx]);
+            setClipboardText(g_app.clipHistory[idx].text);
         }
         pushResult(id, Json::makeBool(true));
     } else if (cmd == "clip-clear") {
@@ -772,28 +823,48 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
         std::string appHint = args.at(1).asStr();
         pushResult(id, Json::makeBool(focusWindowMatching(appHint, "")));
     } else if (cmd == "display-set") {
-        pushResult(id, Json::makeBool(moveToDisplay(args.at(0).asInt(0))));
+        int dispId = args.at(0).asInt(0);
+        moveToDisplay(dispId);
+        pushResult(id, loadJsonFile("custom.json", Json::makeObj()));
     } else if (cmd == "focus") {
         g_app.focusOn = args.at(0).asBool();
         Json d = Json::makeObj();
         d.set("on", Json::makeBool(g_app.focusOn));
+        d.set("apps", Json::makeArr());
+        d.set("cur", Json::makeStr(""));
         pushEvent("focus-live", d);
-        pushResult(id, Json::makeBool(g_app.focusOn));
+        pushResult(id, d);
     } else if (cmd == "sound-load") {
         Json s = loadJsonFile("state.json", Json::makeObj());
         std::string p = s.has("notifSound") ? s.get("notifSound").asStr() : "";
-        pushResult(id, p.empty() ? Json::makeNull() : Json::makeStr(readFileAsDataUrl(p)));
+        if (!p.empty()) {
+            std::string url = readFileAsDataUrl(p);
+            if (!url.empty()) {
+                Json o = Json::makeObj();
+                o.set("url", Json::makeStr(url));
+                o.set("name", Json::makeStr(toUtf8(std::filesystem::path(toWide(p)).filename().wstring())));
+                pushResult(id, o);
+                return;
+            }
+        }
+        pushResult(id, Json::makeNull());
     } else if (cmd == "sound-pick") {
         std::string p = pickFileDialog(L"Audio\0*.wav;*.mp3;*.ogg\0All Files\0*.*\0", L"Select notification sound");
         if (!p.empty()) {
-            Json s = loadJsonFile("state.json", Json::makeObj());
-            if (!s.isObj()) s = Json::makeObj();
-            s.set("notifSound", Json::makeStr(p));
-            saveJsonFile("state.json", s);
-            pushResult(id, Json::makeStr(readFileAsDataUrl(p)));
-        } else {
-            pushResult(id, Json::makeNull());
+            std::string url = readFileAsDataUrl(p);
+            if (!url.empty()) {
+                Json s = loadJsonFile("state.json", Json::makeObj());
+                if (!s.isObj()) s = Json::makeObj();
+                s.set("notifSound", Json::makeStr(p));
+                saveJsonFile("state.json", s);
+                Json o = Json::makeObj();
+                o.set("url", Json::makeStr(url));
+                o.set("name", Json::makeStr(toUtf8(std::filesystem::path(toWide(p)).filename().wstring())));
+                pushResult(id, o);
+                return;
+            }
         }
+        pushResult(id, Json::makeNull());
     } else if (cmd == "sound-clear") {
         Json s = loadJsonFile("state.json", Json::makeObj());
         if (s.isObj()) { s.obj.erase("notifSound"); saveJsonFile("state.json", s); }
@@ -946,11 +1017,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::string txt = getClipboardText();
             if (!txt.empty() && txt.size() < 4000) {
                 std::lock_guard<std::mutex> lk(g_app.clipMu);
-                if (g_app.clipHistory.empty() || g_app.clipHistory.front() != txt) {
-                    g_app.clipHistory.insert(g_app.clipHistory.begin(), txt);
+                if (g_app.clipHistory.empty() || g_app.clipHistory.front().text != txt) {
+                    double ts = nowMs();
+                    g_app.clipHistory.insert(g_app.clipHistory.begin(), { txt, ts });
                     if (g_app.clipHistory.size() > 30) g_app.clipHistory.pop_back();
                     Json d = Json::makeObj();
+                    d.set("kind", Json::makeStr("text"));
                     d.set("text", Json::makeStr(txt));
+                    d.set("at", Json::makeNum(ts));
                     pushEvent("clip", d);
                 }
             }

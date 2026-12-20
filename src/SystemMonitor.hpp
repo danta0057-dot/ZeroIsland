@@ -27,18 +27,17 @@ public:
             prevIdle_ = i; prevKern_ = k; prevUser_ = u;
             hasPrev_ = true;
         }
-        // RAM
+        // RAM (in bytes, as expected by index.html's gb(b) helper)
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
         GlobalMemoryStatusEx(&ms);
-        double totalGb = ms.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
-        double usedGb = (ms.ullTotalPhys - ms.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0);
+        uint64_t totalBytes = ms.ullTotalPhys;
+        uint64_t usedBytes = ms.ullTotalPhys - ms.ullAvailPhys;
 
         out.set("cpu", Json::makeNum(std::round(cpu)));
+        out.set("memUsed", Json::makeNum(static_cast<double>(usedBytes)));
+        out.set("memTotal", Json::makeNum(static_cast<double>(totalBytes)));
         out.set("ram", Json::makeNum(static_cast<double>(ms.dwMemoryLoad)));
-        out.set("ramUsed", Json::makeNum(std::round(usedGb * 10.0) / 10.0));
-        out.set("ramTotal", Json::makeNum(std::round(totalGb * 10.0) / 10.0));
-        out.set("gpu", Json::makeNum(-1));
         return out;
     }
 
@@ -56,21 +55,23 @@ public:
         return out;
     }
 
-    static Json getDisplays() {
-        struct Ctx { Json arr = Json::makeArr(); int idx = 0; } ctx;
+    static Json getDisplays(int currentId = 0) {
+        struct Ctx { Json arr = Json::makeArr(); int idx = 0; int cur = 0; } ctx{ Json::makeArr(), 0, currentId };
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
             auto* c = reinterpret_cast<Ctx*>(lp);
             MONITORINFOEXW mi{};
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(hm, &mi)) {
+                int id = c->idx++;
                 Json d = Json::makeObj();
-                d.set("id", Json::makeNum(c->idx++));
+                d.set("id", Json::makeNum(id));
+                d.set("n", Json::makeNum(id + 1));
                 d.set("x", Json::makeNum(mi.rcMonitor.left));
                 d.set("y", Json::makeNum(mi.rcMonitor.top));
                 d.set("w", Json::makeNum(mi.rcMonitor.right - mi.rcMonitor.left));
                 d.set("h", Json::makeNum(mi.rcMonitor.bottom - mi.rcMonitor.top));
                 d.set("primary", Json::makeBool((mi.dwFlags & MONITORINFOF_PRIMARY) != 0));
-                d.set("label", Json::makeStr(std::to_string(c->idx) + (mi.dwFlags & MONITORINFOF_PRIMARY ? " ★" : "")));
+                d.set("current", Json::makeBool(id == c->cur));
                 c->arr.push(std::move(d));
             }
             return TRUE;
@@ -206,6 +207,7 @@ public:
         out.set("ok", Json::makeBool(true));
         out.set("synced", j.get("syncedLyrics"));
         out.set("plain", j.get("plainLyrics"));
+        out.set("inst", Json::makeBool(j.get("instrumental").asBool()));
         return out;
     }
 

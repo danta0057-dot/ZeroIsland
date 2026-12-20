@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Media.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <string>
@@ -66,6 +67,17 @@ private:
         }
     }
 
+    static std::string repeatToStr(const winrt::Windows::Foundation::IReference<winrt::Windows::Media::MediaPlaybackAutoRepeatMode>& ref) {
+        if (!ref) return "";
+        using Mode = winrt::Windows::Media::MediaPlaybackAutoRepeatMode;
+        switch (ref.Value()) {
+            case Mode::None: return "None";
+            case Mode::List: return "List";
+            case Mode::Track: return "Track";
+        }
+        return "";
+    }
+
     void loop() {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager mgr{ nullptr };
@@ -80,7 +92,6 @@ private:
         while (running_) {
             try {
                 auto session = mgr.GetCurrentSession();
-                // Drain pending commands first
                 std::vector<std::string> pending;
                 {
                     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -97,56 +108,73 @@ private:
                             auto pi = session.GetPlaybackInfo();
                             bool cur = pi.IsShuffleActive() ? pi.IsShuffleActive().Value() : false;
                             session.TryChangeShuffleActiveAsync(!cur).get();
+                        } else if (c == "repeat") {
+                            using Mode = winrt::Windows::Media::MediaPlaybackAutoRepeatMode;
+                            auto pi = session.GetPlaybackInfo();
+                            Mode cur = pi.AutoRepeatMode() ? pi.AutoRepeatMode().Value() : Mode::None;
+                            Mode next = (cur == Mode::None) ? Mode::List : (cur == Mode::List ? Mode::Track : Mode::None);
+                            session.TryChangeAutoRepeatModeAsync(next).get();
                         } else if (c.rfind("seek:", 0) == 0) {
-                            double sec = std::strtod(c.c_str() + 5, nullptr);
-                            session.TryChangePlaybackPositionAsync(static_cast<int64_t>(sec * 10000000.0)).get();
+                            double ms = std::strtod(c.c_str() + 5, nullptr);
+                            session.TryChangePlaybackPositionAsync(static_cast<int64_t>(ms * 10000.0)).get();
                         }
                     }
                 }
 
                 Json out = Json::makeObj();
+                bool thumbChanged = false;
+                std::string trackKey;
                 if (!session) {
                     out.set("ok", Json::makeBool(false));
-                    out.set("playing", Json::makeBool(false));
+                    out.set("key", Json::makeStr(""));
+                    out.set("status", Json::makeStr(""));
                     out.set("title", Json::makeStr(""));
                     out.set("artist", Json::makeStr(""));
-                    out.set("cover", Json::makeStr(""));
+                    lastTrackKey_.clear();
+                    cachedCover_.clear();
                 } else {
                     auto info = session.TryGetMediaPropertiesAsync().get();
                     auto pb = session.GetPlaybackInfo();
                     auto tl = session.GetTimelineProperties();
                     std::string title = toUtf8(std::wstring(info.Title()));
                     std::string artist = toUtf8(std::wstring(info.Artist()));
-                    std::string album = toUtf8(std::wstring(info.AlbumTitle()));
                     std::string appId = toUtf8(std::wstring(session.SourceAppUserModelId()));
-                    std::string trackKey = appId + "|" + title + "|" + artist;
+                    trackKey = appId + "|" + title + "|" + artist;
                     if (trackKey != lastTrackKey_) {
                         lastTrackKey_ = trackKey;
                         cachedCover_ = readThumbnailDataUrl(info.Thumbnail());
+                        thumbChanged = true;
                     }
                     bool playing = pb.PlaybackStatus() ==
                         winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-                    double pos = std::chrono::duration<double>(tl.Position()).count();
-                    double dur = std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count();
-                    if (dur < 0) dur = 0;
+                    double posMs = std::chrono::duration<double, std::milli>(tl.Position()).count();
+                    double durMs = std::chrono::duration<double, std::milli>(tl.EndTime() - tl.StartTime()).count();
+                    if (durMs < 0) durMs = 0;
+                    if (posMs < 0) posMs = 0;
 
                     out.set("ok", Json::makeBool(true));
-                    out.set("active", Json::makeBool(true));
-                    out.set("playing", Json::makeBool(playing));
+                    out.set("key", Json::makeStr(trackKey));
+                    out.set("status", Json::makeStr(playing ? "Playing" : "Paused"));
                     out.set("title", Json::makeStr(title));
                     out.set("artist", Json::makeStr(artist));
-                    out.set("album", Json::makeStr(album));
                     out.set("app", Json::makeStr(appId));
-                    out.set("source", Json::makeStr(appId));
-                    out.set("cover", Json::makeStr(cachedCover_));
-                    out.set("pos", Json::makeNum(pos));
-                    out.set("dur", Json::makeNum(dur));
-                    out.set("shuffle", Json::makeBool(pb.IsShuffleActive() ? pb.IsShuffleActive().Value() : false));
+                    out.set("pos", Json::makeNum(std::round(posMs)));
+                    out.set("dur", Json::makeNum(std::round(durMs)));
+                    if (pb.IsShuffleActive()) out.set("shuffle", Json::makeBool(pb.IsShuffleActive().Value()));
+                    std::string rep = repeatToStr(pb.AutoRepeatMode());
+                    if (!rep.empty()) out.set("repeat", Json::makeStr(rep));
                 }
                 std::string dumped = out.dump();
                 if (dumped != lastJson && cb_) {
                     lastJson = std::move(dumped);
                     cb_(out);
+                }
+                if (thumbChanged && !cachedCover_.empty() && cb_) {
+                    Json th = Json::makeObj();
+                    th.set("kind", Json::makeStr("thumb"));
+                    th.set("key", Json::makeStr(trackKey));
+                    th.set("data", Json::makeStr(cachedCover_));
+                    cb_(th);
                 }
             } catch (...) {}
 
