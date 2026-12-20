@@ -31,6 +31,7 @@ endif()
 target_link_libraries(ZeroIsland PRIVATE
     "${WEBVIEW2_SDK_DIR}/build/native/x64/WebView2LoaderStatic.lib"
     windowsapp
+    dwmapi
     winhttp
     ole32
     oleaut32

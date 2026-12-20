@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include <windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <commdlg.h>
 #include <shlobj.h>
@@ -990,6 +991,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app.controller->put_Bounds(rc);
             }
             return 0;
+        case WM_MOVE:
+        case WM_MOVING:
+            if (g_app.controller) g_app.controller->NotifyParentWindowPositionChanged();
+            return 0;
+        case WM_SETFOCUS:
+            if (g_app.controller) g_app.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
         case WM_TIMER:
             if (wp == TIMER_HOVER && g_app.visible && g_app.hasIslandRect) {
                 POINT pt{};
@@ -1079,12 +1089,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassExW(&wc);
 
-    DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+    DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
     HWND hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"ZeroIsland", WS_POPUP,
                                 0, 0, zi::BASE_WIN_W, zi::BASE_WIN_H, nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
     zi::g_app.hwnd = hwnd;
-    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    MARGINS margins{ -1, -1, -1, -1 };
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
 
     zi::applyWindowPosFromCustom();
     zi::applyIslandRegion();
