@@ -22,10 +22,22 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure CMake (Ninja Release)
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Download WebView2 SDK
+        shell: pwsh
+        run: |
+          $pkg = "Microsoft.Web.WebView2"
+          $ver = "1.0.2903.40"
+          $zip = "$env:RUNNER_TEMP/webview2.nupkg"
+          $dir = "$env:RUNNER_TEMP/webview2-sdk"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/$pkg/$ver" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          echo "WEBVIEW2_SDK_DIR=$dir" >> $env:GITHUB_ENV
 
-      - name: Build Standalone EXE
+      - name: Configure CMake (Ninja Release)
+        shell: pwsh
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEBVIEW2_SDK_DIR="$env:WEBVIEW2_SDK_DIR"
+
+      - name: Build ZeroIsland
         shell: pwsh
         run: |
           $out = cmake --build build --parallel 2>&1
@@ -38,22 +50,28 @@ jobs:
           }
           exit $code
 
-      - name: Show EXE size
+      - name: Package ZIP
         shell: pwsh
         run: |
+          $stage = "$env:RUNNER_TEMP/ZeroIsland-pkg"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "build/ZeroIsland.exe" "$stage/"
+          Copy-Item "build/ui" "$stage/ui" -Recurse
+          Compress-Archive -Path "$stage/*" -DestinationPath "ZeroIsland-Windows-x64.zip" -Force
           $exe = Get-Item "build/ZeroIsland.exe"
-          Write-Host "Built: $($exe.FullName) — $([math]::Round($exe.Length / 1KB, 1)) KB"
+          $zip = Get-Item "ZeroIsland-Windows-x64.zip"
+          Write-Host "EXE: $([math]::Round($exe.Length / 1KB, 1)) KB | ZIP: $([math]::Round($zip.Length / 1KB, 1)) KB"
 
-      - name: Upload ZeroIsland.exe
+      - name: Upload ZeroIsland-Windows-x64
         uses: actions/upload-artifact@v4
         with:
           name: ZeroIsland-Windows-x64
-          path: build/ZeroIsland.exe
+          path: ZeroIsland-Windows-x64.zip
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: ZeroIsland ${{ github.ref_name }}
-          files: build/ZeroIsland.exe
+          files: ZeroIsland-Windows-x64.zip
           generate_release_notes: true
