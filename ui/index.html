@@ -4767,7 +4767,7 @@
     var k = Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height);
     if (k !== rectSent) { rectSent = k; try { window.api.islandRect({ x: r.left, y: r.top, w: r.width, h: r.height }); } catch (e) {} }
   }
-  setInterval(sendRect, 200); sendRect();
+  setInterval(sendRect, 60); sendRect();
   island.addEventListener('mouseleave', function () { over = false; syncMouse(); });
   // Подстраховка: mouseleave иногда не срабатывает у прозрачных always-on-top окон
   // (особенно при быстром уводе мыши), и остров зависает «развёрнутым». Раз в полсекунды

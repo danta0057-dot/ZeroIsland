@@ -142,7 +142,7 @@
     displaySet: function (id) { return invoke('display-set', [id]); },
     customDragStart: function (sx, sy) { send('custom-drag-start', [sx, sy]); },
     customDragMove: function (dx, dy) { return invoke('custom-drag-move', [dx, dy]); },
-    customDragEnd: function () { send('custom-drag-end'); },
+    customDragEnd: function () { return invoke('custom-drag-end'); },
     customReset: function () { return invoke('custom-reset'); },
     blurActive: function (v) { send('blur-active', [!!v]); },
     onBlurBg: function (cb) { on('blur-bg', cb); },

@@ -31,8 +31,8 @@ static constexpr UINT ID_TRAY_QUIT = 1002;
 static constexpr UINT_PTR TIMER_HOVER = 1;
 static constexpr UINT_PTR TIMER_BATT = 2;
 
-static constexpr int WIN_W = 440;
-static constexpr int WIN_H = 540;
+static constexpr int BASE_WIN_W = 440;
+static constexpr int BASE_WIN_H = 540;
 
 struct AppState {
     HWND hwnd = nullptr;
@@ -42,10 +42,9 @@ struct AppState {
     MediaEngine media;
     SystemMonitor sys;
 
-    RECT islandRect{ 140, 0, 300, 40 };
+    RECT islandRectCss{ 160, 8, 280, 42 };
     bool hasIslandRect = false;
     bool hoverFromUi = false;
-    bool clickThrough = true;
     bool visible = true;
 
     std::string lang = "ru";
@@ -59,11 +58,38 @@ struct AppState {
     std::mutex pushMu;
     std::vector<std::string> pushQueue;
 
-    int dragStartX = 0, dragStartY = 0;
-    int dragWinX = 0, dragWinY = 0;
+    bool dragging = false;
 };
 
 static AppState g_app;
+
+static float getDpiScale(HWND hwnd) {
+    UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96;
+    if (dpi == 0) dpi = 96;
+    return static_cast<float>(dpi) / 96.0f;
+}
+
+static int winW() { return static_cast<int>(std::lround(BASE_WIN_W * getDpiScale(g_app.hwnd))); }
+static int winH() { return static_cast<int>(std::lround(BASE_WIN_H * getDpiScale(g_app.hwnd))); }
+
+static void applyIslandRegion() {
+    if (!g_app.hwnd) return;
+    if (g_app.quickOpen) {
+        // Full window active while quick panel (calc/translate) is open
+        SetWindowRgn(g_app.hwnd, nullptr, TRUE);
+        return;
+    }
+    float s = getDpiScale(g_app.hwnd);
+    int pad = static_cast<int>(std::lround(6 * s));
+    int l = std::max(0, static_cast<int>(std::lround(g_app.islandRectCss.left * s)) - pad);
+    int t = std::max(0, static_cast<int>(std::lround(g_app.islandRectCss.top * s)) - pad);
+    int r = std::min(winW(), static_cast<int>(std::lround(g_app.islandRectCss.right * s)) + pad);
+    int b = std::min(winH(), static_cast<int>(std::lround(g_app.islandRectCss.bottom * s)) + pad);
+    if (r <= l || b <= t) return;
+    int rad = static_cast<int>(std::lround(28 * s));
+    HRGN rgn = CreateRoundRectRgn(l, t, r + 1, b + 1, rad, rad);
+    SetWindowRgn(g_app.hwnd, rgn, TRUE);
+}
 
 static void enqueuePush(const std::string& jsonStr) {
     {
@@ -102,27 +128,19 @@ static void flushPushQueue() {
     }
 }
 
-static void setClickThrough(bool through) {
-    if (!g_app.hwnd || g_app.clickThrough == through) return;
-    g_app.clickThrough = through;
-    LONG_PTR ex = GetWindowLongPtrW(g_app.hwnd, GWL_EXSTYLE);
-    if (through) ex |= WS_EX_TRANSPARENT;
-    else ex &= ~WS_EX_TRANSPARENT;
-    SetWindowLongPtrW(g_app.hwnd, GWL_EXSTYLE, ex);
-}
-
 static void positionWindowTopCenter() {
     RECT wa{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int x = wa.left + ((wa.right - wa.left) - WIN_W) / 2;
-    int y = wa.top + 6;
-    SetWindowPos(g_app.hwnd, HWND_TOPMOST, x, y, WIN_W, WIN_H, SWP_NOACTIVATE);
+    int w = winW(), h = winH();
+    int x = wa.left + ((wa.right - wa.left) - w) / 2;
+    int y = wa.top + 4;
+    SetWindowPos(g_app.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
 
 static void applyWindowPosFromCustom() {
     Json c = loadJsonFile("custom.json", Json::makeObj());
-    if (c.has("x") && c.has("y")) {
-        SetWindowPos(g_app.hwnd, HWND_TOPMOST, c.get("x").asInt(), c.get("y").asInt(), WIN_W, WIN_H, SWP_NOACTIVATE);
+    if (c.has("posX") && c.get("posX").isNum() && c.has("posY") && c.get("posY").isNum()) {
+        SetWindowPos(g_app.hwnd, HWND_TOPMOST, c.get("posX").asInt(), c.get("posY").asInt(), winW(), winH(), SWP_NOACTIVATE);
     } else {
         positionWindowTopCenter();
     }
@@ -329,13 +347,14 @@ static bool moveToDisplay(int targetIdx) {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
     if (!ctx.ok) return false;
-    int x = ctx.wa.left + ((ctx.wa.right - ctx.wa.left) - WIN_W) / 2;
-    int y = ctx.wa.top + 6;
-    SetWindowPos(g_app.hwnd, HWND_TOPMOST, x, y, WIN_W, WIN_H, SWP_NOACTIVATE);
+    int w = winW(), h = winH();
+    int x = ctx.wa.left + ((ctx.wa.right - ctx.wa.left) - w) / 2;
+    int y = ctx.wa.top + 4;
+    SetWindowPos(g_app.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
     Json c = loadJsonFile("custom.json", Json::makeObj());
     if (!c.isObj()) c = Json::makeObj();
-    c.set("x", Json::makeNum(x));
-    c.set("y", Json::makeNum(y));
+    c.set("posX", Json::makeNum(x));
+    c.set("posY", Json::makeNum(y));
     c.set("displayId", Json::makeNum(targetIdx));
     saveJsonFile("custom.json", c);
     return true;
@@ -435,15 +454,15 @@ static void handleSend(const std::string& cmd, const Json& args) {
         }
     } else if (cmd == "hover") {
         g_app.hoverFromUi = args.at(0).asBool();
-        setClickThrough(!g_app.hoverFromUi);
     } else if (cmd == "island-rect") {
         const Json& r = args.at(0);
         if (r.isObj() && r.has("w") && r.has("h")) {
-            g_app.islandRect.left = r.get("x").asInt();
-            g_app.islandRect.top = r.get("y").asInt();
-            g_app.islandRect.right = g_app.islandRect.left + r.get("w").asInt();
-            g_app.islandRect.bottom = g_app.islandRect.top + r.get("h").asInt();
+            g_app.islandRectCss.left = r.get("x").asInt();
+            g_app.islandRectCss.top = r.get("y").asInt();
+            g_app.islandRectCss.right = g_app.islandRectCss.left + r.get("w").asInt();
+            g_app.islandRectCss.bottom = g_app.islandRectCss.top + r.get("h").asInt();
             g_app.hasIslandRect = true;
+            applyIslandRegion();
         }
     } else if (cmd == "media-cmd") {
         g_app.media.sendCommand(args.at(0).asStr());
@@ -488,10 +507,8 @@ static void handleSend(const std::string& cmd, const Json& args) {
         g_app.bindsPaused = args.at(0).asBool();
     } else if (cmd == "quick-state") {
         g_app.quickOpen = args.at(0).asBool();
-        if (g_app.quickOpen) {
-            setClickThrough(false);
-            SetForegroundWindow(g_app.hwnd);
-        }
+        applyIslandRegion();
+        if (g_app.quickOpen) SetForegroundWindow(g_app.hwnd);
     } else if (cmd == "blur-active") {
         g_app.blurActive = args.at(0).asBool();
         if (g_app.blurActive) captureBlurBackground();
@@ -500,21 +517,16 @@ static void handleSend(const std::string& cmd, const Json& args) {
     } else if (cmd == "shelf-drag") {
         startFileDrag(args.at(0).asStr());
     } else if (cmd == "custom-drag-start") {
-        POINT pt{};
-        GetCursorPos(&pt);
-        RECT wr{};
-        GetWindowRect(g_app.hwnd, &wr);
-        g_app.dragStartX = pt.x;
-        g_app.dragStartY = pt.y;
-        g_app.dragWinX = wr.left;
-        g_app.dragWinY = wr.top;
+        g_app.dragging = true;
     } else if (cmd == "custom-drag-end") {
+        g_app.dragging = false;
         RECT wr{};
         GetWindowRect(g_app.hwnd, &wr);
         Json c = loadJsonFile("custom.json", Json::makeObj());
         if (!c.isObj()) c = Json::makeObj();
-        c.set("x", Json::makeNum(wr.left));
-        c.set("y", Json::makeNum(wr.top));
+        c.set("position", Json::makeStr("custom"));
+        c.set("posX", Json::makeNum(wr.left));
+        c.set("posY", Json::makeNum(wr.top));
         saveJsonFile("custom.json", c);
     }
 }
@@ -608,24 +620,45 @@ static void handleInvoke(double id, const std::string& cmd, const Json& args) {
         if (d.isObj()) { d.obj.erase("bgImg"); saveJsonFile("design.json", d); }
         pushResult(id, Json::makeBool(true));
     } else if (cmd == "custom-load") {
-        pushResult(id, loadJsonFile("custom.json", Json::makeObj()));
+        Json c = loadJsonFile("custom.json", Json::makeObj());
+        if (!c.isObj()) c = Json::makeObj();
+        if (!c.has("position")) c.set("position", Json::makeStr("center"));
+        if (!c.has("size")) c.set("size", Json::makeStr("medium"));
+        pushResult(id, c);
     } else if (cmd == "custom-save") {
         saveJsonFile("custom.json", args.at(0));
         pushResult(id, Json::makeBool(true));
     } else if (cmd == "custom-drag-move") {
-        int dx = args.at(0).asInt();
-        int dy = args.at(1).asInt();
-        int nx = g_app.dragWinX + dx;
-        int ny = g_app.dragWinY + dy;
-        SetWindowPos(g_app.hwnd, HWND_TOPMOST, nx, ny, WIN_W, WIN_H, SWP_NOACTIVATE);
+        if (!g_app.dragging) { pushResult(id, Json::makeObj()); return; }
+        float s = getDpiScale(g_app.hwnd);
+        int dx = static_cast<int>(std::lround(args.at(0).asNum() * s));
+        int dy = static_cast<int>(std::lround(args.at(1).asNum() * s));
+        RECT wr{};
+        GetWindowRect(g_app.hwnd, &wr);
+        int nx = wr.left + dx;
+        int ny = wr.top + dy;
+        SetWindowPos(g_app.hwnd, HWND_TOPMOST, nx, ny, winW(), winH(), SWP_NOACTIVATE);
         Json o = Json::makeObj();
-        o.set("x", Json::makeNum(nx));
-        o.set("y", Json::makeNum(ny));
+        o.set("near", Json::makeBool(ny <= 24));
         pushResult(id, o);
+    } else if (cmd == "custom-drag-end") {
+        g_app.dragging = false;
+        RECT wr{};
+        GetWindowRect(g_app.hwnd, &wr);
+        Json c = loadJsonFile("custom.json", Json::makeObj());
+        if (!c.isObj()) c = Json::makeObj();
+        c.set("position", Json::makeStr("custom"));
+        c.set("posX", Json::makeNum(wr.left));
+        c.set("posY", Json::makeNum(wr.top));
+        saveJsonFile("custom.json", c);
+        pushResult(id, c);
     } else if (cmd == "custom-reset") {
-        saveJsonFile("custom.json", Json::makeObj());
+        Json c = Json::makeObj();
+        c.set("position", Json::makeStr("center"));
+        c.set("size", Json::makeStr("medium"));
+        saveJsonFile("custom.json", c);
         positionWindowTopCenter();
-        pushResult(id, Json::makeBool(true));
+        pushResult(id, c);
     } else if (cmd == "notes-load") {
         pushResult(id, loadJsonFile("notes.json", Json::makeArr()));
     } else if (cmd == "notes-save") {
@@ -887,17 +920,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_TIMER:
-            if (wp == TIMER_HOVER && g_app.visible) {
+            if (wp == TIMER_HOVER && g_app.visible && g_app.hasIslandRect) {
                 POINT pt{};
                 GetCursorPos(&pt);
                 RECT wr{};
                 GetWindowRect(hwnd, &wr);
+                float s = getDpiScale(hwnd);
+                int pad = static_cast<int>(std::lround(4 * s));
+                RECT r{
+                    static_cast<LONG>(std::lround(g_app.islandRectCss.left * s)) - pad,
+                    static_cast<LONG>(std::lround(g_app.islandRectCss.top * s)) - pad,
+                    static_cast<LONG>(std::lround(g_app.islandRectCss.right * s)) + pad,
+                    static_cast<LONG>(std::lround(g_app.islandRectCss.bottom * s)) + pad
+                };
                 POINT local{ pt.x - wr.left, pt.y - wr.top };
-                bool inside = g_app.hasIslandRect
-                    ? (PtInRect(&g_app.islandRect, local) != FALSE)
-                    : (PtInRect(&wr, pt) != FALSE);
-                if (inside != !g_app.clickThrough) {
-                    setClickThrough(!inside);
+                bool inside = (PtInRect(&r, local) != FALSE) || g_app.quickOpen;
+                static bool lastInside = false;
+                if (inside != lastInside) {
+                    lastInside = inside;
                     pushEvent("hover-pt", Json::makeBool(inside));
                 }
             }
@@ -965,14 +1005,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassExW(&wc);
 
-    DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
     HWND hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"ZeroIsland", WS_POPUP,
-                                0, 0, zi::WIN_W, zi::WIN_H, nullptr, nullptr, hInst, nullptr);
+                                0, 0, zi::BASE_WIN_W, zi::BASE_WIN_H, nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
     zi::g_app.hwnd = hwnd;
     SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 
     zi::applyWindowPosFromCustom();
+    zi::applyIslandRegion();
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     UpdateWindow(hwnd);
 
